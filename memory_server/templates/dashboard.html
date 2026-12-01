@@ -1,0 +1,63 @@
+<!DOCTYPE html>
+<html lang="id">
+<head>
+    <meta charset="UTF-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1.0">
+    <title>Krieva Memory Dashboard</title>
+    <style>
+        body { font-family: 'Segoe UI', sans-serif; background: #1e1e2e; color: #cdd6f4; padding: 20px; margin: 0; }
+        .container { max-width: 1000px; margin: 0 auto; }
+        h1 { color: #89b4fa; text-align: center; }
+        .stats { display: flex; gap: 20px; margin-bottom: 20px; }
+        .card { background: #313244; padding: 20px; border-radius: 10px; flex: 1; text-align: center; box-shadow: 0 4px 6px rgba(0,0,0,0.3); }
+        .card h2 { margin: 0; color: #a6e3a1; font-size: 2.5em; }
+        .card p { margin: 5px 0 0 0; color: #bac2de; }
+        table { width: 100%; border-collapse: collapse; background: #313244; border-radius: 10px; overflow: hidden; box-shadow: 0 4px 6px rgba(0,0,0,0.3); }
+        th, td { padding: 15px; text-align: left; border-bottom: 1px solid #45475a; }
+        th { background: #45475a; color: #f9e2af; font-weight: bold; }
+        tr:hover { background: #585b70; }
+        .score-high { color: #a6e3a1; font-weight: bold; font-size: 1.2em; }
+        .score-low { color: #f38ba8; font-weight: bold; font-size: 1.2em; }
+        .badge { padding: 4px 10px; border-radius: 12px; font-size: 0.85em; background: #89b4fa; color: #1e1e2e; font-weight: bold; }
+    </style>
+</head>
+<body>
+    <div class="container">
+        <h1>🧠 Krieva Memory Dashboard</h1>
+        
+        <div class="stats">
+            <div class="card">
+                <h2 id="total-mem">{{ memories|length }}</h2>
+                <p>Total Memori</p>
+            </div>
+            <div class="card">
+                <h2 style="color: #89b4fa;" id="graph-nodes">{{ graph.nodes|length }}</h2>
+                <p>Graph Nodes</p>
+            </div>
+        </div>
+
+        <table>
+            <thead>
+                <tr>
+                    <th>Waktu</th>
+                    <th>Peran</th>
+                    <th>Isi Memori</th>
+                    <th>Skor</th>
+                </tr>
+            </thead>
+            <tbody>
+                {% for mem in memories|reverse %}
+                <tr>
+                    <td>{{ mem.timestamp[11:19] }}</td>
+                    <td><span class="badge">{{ mem.role }}</span></td>
+                    <td>{{ mem.content }}</td>
+                    <td class="{% if mem.score >= 7 %}score-high{% elif mem.score <= 4 %}score-low{% endif %}">{{ mem.score }}</td>
+                </tr>
+                {% else %}
+                <tr><td colspan="4" style="text-align:center;">Belum ada memori tersimpan.</td></tr>
+                {% endfor %}
+            </tbody>
+        </table>
+    </div>
+</body>
+</html>

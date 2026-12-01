@@ -1,0 +1,31 @@
+# --- KEAMANAN (JANGAN PERNAH DI-PUSH) ---
+api_vault.json
+.env
+*.env
+.env.*
+mcp_bridge.py.bak*
+*~.json
+
+# --- DATA PRIBADI (MEMORI & GRAPH) ---
+memory_server/data/memories.json
+memory_server/data/knowledge_graph.json
+memory_server/data/*.bak*
+memory_server/logs/
+*.log
+
+# --- PYTHON CACHE & VIRTUAL ENV ---
+__pycache__/
+*.pyc
+*.pyo
+venv/
+.venv/
+
+# --- BACKUP & TEMPORARY ---
+*.bak
+*.bak-*
+*.tmp
+*.swp
+
+# --- OS FILES ---
+.DS_Store
+Thumbs.db
