@@ -9,6 +9,7 @@ from datetime import datetime
 from telegram import Update, InlineKeyboardMarkup, InlineKeyboardButton
 from telegram.ext import ApplicationBuilder, ContextTypes, CommandHandler, MessageHandler, CallbackQueryHandler, filters
 from mcp_bridge import AgentMemoryBridge
+from skills_loader import load_skills, build_skills_context, compose_system_prompt
 
 def get_groq_key():
     """Ambil API key Groq dari api_vault.json"""
@@ -334,7 +335,8 @@ async def proses_sintesis(update: Update, context: ContextTypes.DEFAULT_TYPE, te
     # 4. Susun Prompt terstruktur (alur respons) + konteks memori <= 500 token
     system_instruction = build_structured_instruction(is_eksekusi)
     memory_context = build_memory_context(preferensi, konteks_memory)
-    system_prompt = KRIEVA_PERSONA.format(memory_context=memory_context)
+    skills_context = build_skills_context(load_skills())
+    system_prompt = compose_system_prompt(KRIEVA_PERSONA, memory_context, skills_context)
 
     # ─── Bangun messages (system + user) ───
     messages = [
