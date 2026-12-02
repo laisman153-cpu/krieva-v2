@@ -32,6 +32,90 @@ import json as _json
 MODEL_FILE = str(Path(__file__).parent / ".krieva_model")
 DEFAULT_PROVIDER = "Groq"
 
+# --- KONSTANTA OPTIMASI KONTEKS & MEMORI (Fase 4 / Task 1) ---
+CONTEXT_TOKEN_BUDGET = 500
+PREF_BUDGET_TOKENS = 150
+RECALL_BUDGET_TOKENS = 350
+CHARS_PER_TOKEN = 4
+RECALL_LIMIT = 3
+MEMORY_MD_PATH = "/workspaces/krieva-v2/memory.md"
+MEMORY_CONN_TTL_SEC = 30
+
+
+def estimate_tokens(text):
+    """Estimasi kasar jumlah token (~CHARS_PER_TOKEN char/token), dibulatkan ke atas."""
+    if not text:
+        return 0
+    return (len(text) + CHARS_PER_TOKEN - 1) // CHARS_PER_TOKEN
+
+
+def trim_to_budget(text, budget_tokens):
+    """Pangkas teks agar tidak melebihi budget token, memotong pada batas kata + '…'."""
+    if not text:
+        return ""
+    if estimate_tokens(text) <= budget_tokens:
+        return text
+    max_chars = budget_tokens * CHARS_PER_TOKEN
+    if max_chars <= 0:
+        return ""
+    truncated = text[:max_chars]
+    if " " in truncated:
+        truncated = truncated[:truncated.rfind(" ")]
+    while truncated and estimate_tokens(truncated + "…") > budget_tokens:
+        truncated = truncated[:-1]
+    return truncated.rstrip() + "…"
+
+
+def load_core_preferences(path=MEMORY_MD_PATH):
+    """Baca preferensi inti dari memory.md. Return '' bila tidak ada/kosong/error."""
+    try:
+        with open(path, "r") as f:
+            text = f.read()
+    except Exception:
+        return ""
+    return " ".join(text.split())
+
+
+def build_memory_context(preferensi, konteks_memory):
+    """Susun konteks memori dalam CONTEXT_TOKEN_BUDGET (pref<=150, recall<=350, total<=500)."""
+    pref = trim_to_budget(preferensi or "", PREF_BUDGET_TOKENS)
+    recall = trim_to_budget(konteks_memory or "", RECALL_BUDGET_TOKENS)
+
+    def compose(p, r):
+        parts = []
+        if p:
+            parts.append(f"Preferensi Inti:\n{p}")
+        if r:
+            parts.append(f"Konteks Relevan:\n{r}")
+        return "\n\n".join(parts)
+
+    result = compose(pref, recall)
+    while estimate_tokens(result) > CONTEXT_TOKEN_BUDGET and recall:
+        recall = trim_to_budget(recall, estimate_tokens(recall) - 1)
+        result = compose(pref, recall)
+    return result
+
+
+def resolve_provider_config():
+    """Return (key, model, endpoint) yang konsisten dari satu provider. Fallback aman."""
+    provider, key, model, endpoint = get_active_cfg()
+    if key and endpoint:
+        return key, model, endpoint
+    gkey, gmodel, gendpoint = vault_reader.get_chat_config("Groq")
+    if gkey and gendpoint:
+        return gkey, gmodel or model, gendpoint
+    return key, model, endpoint
+
+
+def build_structured_instruction(is_eksekusi):
+    """Instruksi alur respons terstruktur; pertahankan jalur EKSEKUSI FINAL."""
+    if is_eksekusi:
+        return ("User meminta EKSEKUSI FINAL. Berdasarkan seluruh diskusi dan konteks sebelumnya, "
+                "berikan hasil akhir yang siap pakai (kode, teks, atau jawaban) secara lengkap tanpa basa-basi.")
+    return ("Lanjutkan diskusi dengan user secara natural. Susun balasan dengan alur: "
+            "1) pahami maksud utama pesan; 2) jawab/tindak langsung (TL;DR singkat di awal); "
+            "3) verifikasi atau langkah lanjutan seperlunya secara ringkas.")
+
 def load_model_choice():
     """Baca pilihan dari .krieva_model (format JSON). Return (provider, model)."""
     if os.path.exists(MODEL_FILE):
@@ -226,33 +310,30 @@ async def kirim_pesan_panjang(update, teks, prefix=''):
 
 
 async def proses_sintesis(update: Update, context: ContextTypes.DEFAULT_TYPE, teks_user: str):
+    # 0. Inisialisasi aman (fix E5)
+    memory_ok = False
+
     # 1. Deteksi apakah ini perintah eksekusi
     is_eksekusi = "#eksekusi" in teks_user.lower()
     clean_text = teks_user.replace("#eksekusi", "").replace("#EKSEKUSI", "").strip()
 
-    # 2. Ambil konteks dari memory utama (HP 8GB)
-    memory_bridge.connect()
-    konteks_memory = memory_bridge.recall(clean_text) if memory_bridge.is_connected else ""
-    
-    # 3. Ambil preferensi dari Second Brain
-    preferensi = ""
-    memory_file = os.path.join(BASE_DIR, "memory.md")
-    if os.path.exists(memory_file):
-        preferensi = f"\nPreferensi User:\n{open(memory_file).read()}\n"
+    # 2. Ambil konteks dari memory utama (HP 8GB) — cache TTL + try/except (fix E6/R9)
+    memory_bridge.connect(force=False)
+    konteks_memory = ""
+    if memory_bridge.is_connected:
+        try:
+            konteks_memory = memory_bridge.recall(clean_text, limit=RECALL_LIMIT)
+        except Exception:
+            konteks_memory = ""
+
+    # 3. Ambil preferensi inti dari memory.md kanonik (fallback aman) + batasi budget (fix E2/E9/R7)
+    preferensi = load_core_preferences(MEMORY_MD_PATH)
 
     await context.bot.send_chat_action(chat_id=update.effective_chat.id, action="typing")
-    url = GROQ_URL  # ← Groq untuk Chat
-    headers = {"Authorization": f"Bearer {GROQ_KEY}", "Content-Type": "application/json"}
-    
-    # 4. Susun Prompt
-    if is_eksekusi:
-        # Prompt khusus jika ini adalah finalisasi diskusi
-        system_instruction = "User meminta EKSEKUSI FINAL. Berdasarkan seluruh diskusi dan konteks sebelumnya, berikan hasil akhir yang siap pakai (kode, teks, atau jawaban) secara lengkap tanpa basa-basi."
-    else:
-        system_instruction = "Lanjutkan diskusi dengan user secara natural."
 
-    # ─── Bangun system prompt (persona + memori) ───
-    memory_context = f"{preferensi}\nKonteks Diskusi Sebelumnya:\n{konteks_memory}"
+    # 4. Susun Prompt terstruktur (alur respons) + konteks memori <= 500 token
+    system_instruction = build_structured_instruction(is_eksekusi)
+    memory_context = build_memory_context(preferensi, konteks_memory)
     system_prompt = KRIEVA_PERSONA.format(memory_context=memory_context)
 
     # ─── Bangun messages (system + user) ───
@@ -261,8 +342,9 @@ async def proses_sintesis(update: Update, context: ContextTypes.DEFAULT_TYPE, te
         {"role": "user", "content": f"Instruksi: {system_instruction}\n\nPesan User: {clean_text}"}
     ]
 
-    # Pakai model terpilih (bisa diganti via /model)
-    active_provider, active_key, active_model, endpoint = get_active_cfg()
+    # Pakai model terpilih (bisa diganti via /model) — key/model/endpoint konsisten (fix E4)
+    active_key, active_model, endpoint = resolve_provider_config()
+    headers = {"Authorization": f"Bearer {active_key}", "Content-Type": "application/json"}
     payload = {"model": active_model, "messages": messages}
 
     try:
@@ -283,10 +365,13 @@ async def proses_sintesis(update: Update, context: ContextTypes.DEFAULT_TYPE, te
         
         # 5. Simpan percakapan ke memory utama (HP 8GB) untuk konteks masa depan
         if memory_bridge.is_connected:
-            # Simpan USER message di FOREGROUND (tunggu hasilnya)
-            remember_result = memory_bridge.remember("user", teks_user)
-            memory_ok = remember_result.get("ok", False)
-            threading.Thread(target=memory_bridge.remember, args=("assistant", jawaban), daemon=False).start()
+            try:
+                # Simpan USER message di FOREGROUND (tunggu hasilnya)
+                remember_result = memory_bridge.remember("user", teks_user)
+                memory_ok = bool(remember_result.get("ok", False)) if isinstance(remember_result, dict) else False
+                threading.Thread(target=memory_bridge.remember, args=("assistant", jawaban), daemon=False).start()
+            except Exception:
+                memory_ok = False
 
         # 6. Jika ini eksekusi, tempel ke Wadah_tempel
         if is_eksekusi:

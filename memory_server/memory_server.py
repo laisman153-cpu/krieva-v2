@@ -1,12 +1,54 @@
 from flask import Flask, request, jsonify, render_template
-import json, os, uuid
+import json, os, uuid, math, re
+from collections import Counter
 from datetime import datetime
 
 THRESHOLD_SEM = 0.65  # Ambang minimal cosine similarity (Gemini)
 import prm_scorer
 import vector_search
-import fast_recall
+try:
+    import fast_recall  # Jalur cepat opsional (bila tersedia).
+except ImportError:
+    fast_recall = None
 import graph_extractor
+
+
+def _tokenize(text):
+    return re.findall(r"\w+", (text or "").lower())
+
+
+def _bm25_filter_candidates(query, mem, top_k=50):
+    """Filter kandidat BM25-lite (k1=1.5, b=0.75). Return list terurut atau []."""
+    if not mem:
+        return []
+    q_terms = _tokenize(query)
+    if not q_terms:
+        return []
+    docs = [_tokenize(m.get("content", "")) for m in mem]
+    N = len(docs)
+    avgdl = sum(len(d) for d in docs) / N if N else 0.0
+    df = Counter()
+    for d in docs:
+        for t in set(d):
+            df[t] += 1
+    k1, b = 1.5, 0.75
+    scored = []
+    for m, d in zip(mem, docs):
+        if not d:
+            continue
+        tf = Counter(d)
+        dl = len(d)
+        score = 0.0
+        for t in q_terms:
+            if t not in tf:
+                continue
+            idf = math.log(1 + (N - df[t] + 0.5) / (df[t] + 0.5))
+            denom = tf[t] + k1 * (1 - b + b * (dl / avgdl if avgdl else 0))
+            score += idf * (tf[t] * (k1 + 1)) / denom if denom else 0.0
+        if score > 0:
+            scored.append((score, m))
+    scored.sort(key=lambda x: x[0], reverse=True)
+    return [m for _, m in scored[:top_k]]
 
 app = Flask(__name__, template_folder='templates')
 MEMORY_FILE = "data/memories.json"
@@ -187,7 +229,15 @@ def recall():
     query_words = set(query.split())
 
     # 1. FILTER DULU dengan BM25 (dari 447 → ~50 kandidat)
-    candidates = fast_recall.filter_candidates(query, mem, top_k=50)
+    try:
+        if fast_recall is not None:
+            candidates = fast_recall.filter_candidates(query, mem, top_k=50)
+        else:
+            candidates = _bm25_filter_candidates(query, mem, top_k=50)
+    except Exception as e:
+        print(f"[RECALL] Filter error: {e}; fallback ke memori mentah.")
+        candidates = mem[:50]
+        log_audit('RECALL_FILTER_FALLBACK', f"Query: '{query}', Error: {e}")
     # Fallback: kalau kandidat terlalu sedikit, tambah memori penting (score >= 7)
     if len(candidates) < 10:
         candidate_ids = {m['id'] for m in candidates}
