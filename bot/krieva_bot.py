@@ -67,7 +67,35 @@ def trim_to_budget(text, budget_tokens):
     return truncated.rstrip() + "…"
 
 
-def load_core_preferences(path=MEMORY_MD_PATH):
+OTAK2_DIR = os.environ.get("OTAK2_DIR", os.path.expanduser("~/hp-termux/otak2"))
+
+
+def read_otak2_context(limit=5):
+    """Baca N file .md terbaru dari inbox+projects Otak2, gabungkan & trim ke 200 token."""
+    files = []
+    for sub in ("inbox", "projects"):
+        d = os.path.join(OTAK2_DIR, sub)
+        if os.path.isdir(d):
+            files.extend(glob.glob(os.path.join(d, "*.md")))
+    if not files:
+        return ""
+    files.sort(key=os.path.getmtime, reverse=True)
+    chunks = []
+    for f in files[:limit]:
+        try:
+            with open(f, "r") as fh:
+                text = fh.read()
+            if text.startswith("---"):
+                parts = text.split("---", 2)
+                body = parts[2].strip() if len(parts) >= 3 else text.strip()
+            else:
+                body = text.strip()
+            if body:
+                chunks.append(body)
+        except Exception:
+            continue
+    joined = "\n\n".join(chunks)
+    return trim_to_budget(joined, 200)
     """Baca preferensi inti dari memory.md. Return '' bila tidak ada/kosong/error."""
     try:
         with open(path, "r") as f:
@@ -265,7 +293,25 @@ async def list_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE):
     for f in files: res += f"- `{os.path.basename(f).replace('.md', '')}`\n"
     await update.message.reply_text(res, parse_mode='Markdown')
 
-async def ingest_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE):
+async def otak2_move_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    if len(context.args) < 2:
+        await update.message.reply_text("Format: `/otak2_move <inbox|projects> <projects|archive>`", parse_mode='Markdown')
+        return
+    src, dst = context.args[0], context.args[1]
+    pattern = context.args[2] if len(context.args) > 2 else "*.md"
+    allowed = {"inbox", "projects", "archive"}
+    if src not in allowed or dst not in allowed or src == dst:
+        await update.message.reply_text("❌ Subfolder tidak valid.")
+        return
+    src_dir = os.path.join(OTAK2_DIR, src)
+    dst_dir = os.path.join(OTAK2_DIR, dst)
+    os.makedirs(dst_dir, exist_ok=True)
+    count = 0
+    for f in glob.glob(os.path.join(src_dir, pattern)):
+        if os.path.isfile(f):
+            os.rename(f, os.path.join(dst_dir, os.path.basename(f)))
+            count += 1
+    await update.message.reply_text(f"✅ {count} file .md dipindah {src} -> {dst} (pattern: {pattern}).")
     files = glob.glob(os.path.join(ROW_DIR, "*.md"))
     if not files: 
         await update.message.reply_text("📭 Folder row/ kosong.")
@@ -326,6 +372,10 @@ async def proses_sintesis(update: Update, context: ContextTypes.DEFAULT_TYPE, te
             konteks_memory = memory_bridge.recall(clean_text, limit=RECALL_LIMIT)
         except Exception:
             konteks_memory = ""
+
+    otak2_ctx = read_otak2_context()
+    if otak2_ctx:
+        konteks_memory = (f"{konteks_memory}\n\nOtak2:\n{otak2_ctx}").strip() if konteks_memory else f"Otak2:\n{otak2_ctx}"
 
     # 3. Ambil preferensi inti dari memory.md kanonik (fallback aman) + batasi budget (fix E2/E9/R7)
     preferensi = load_core_preferences(MEMORY_MD_PATH)
@@ -506,6 +556,7 @@ def main():
     app.add_handler(CommandHandler("project", project_cmd))
     app.add_handler(CommandHandler("list", list_cmd))
     app.add_handler(CommandHandler("ingest", ingest_cmd))
+    app.add_handler(CommandHandler("otak2_move", otak2_move_cmd))
     app.add_handler(CommandHandler("model", model_cmd))
     app.add_handler(CallbackQueryHandler(model_callback, pattern="^(provider:|set_model:|back_to_provider)"))
     app.add_handler(MessageHandler(filters.TEXT & ~filters.COMMAND, handle_text))

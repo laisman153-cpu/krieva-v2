@@ -304,6 +304,11 @@ def dashboard():
     kg = load_json(KG_FILE, {"nodes": [], "edges": []})
     return render_template('dashboard.html', memories=mem, graph=kg)
 
+@app.route('/health', methods=['GET'])
+def health():
+    return jsonify({"status": "ok"})
+
+
 if __name__ == '__main__':
 
     app.run(host='0.0.0.0', port=3111, debug=True)

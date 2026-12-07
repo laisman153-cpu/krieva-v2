@@ -20,6 +20,12 @@ WADAH_DIR = Path("/storage/emulated/0/Documents/Wadah_ketikan")
 HP2_DIR = Path.home() / "krieva" / "wadah_ketikan" / "_hp2"
 PROCESSED_DIR = WADAH_DIR / ".processed"
 MEMORY_URL = "http://127.0.0.1:3111/remember"
+OTAK2_DIR = Path(os.environ.get("OTAK2_DIR", str(Path.home() / "hp-termux" / "otak2")))
+OTAK2_INBOX = OTAK2_DIR / "inbox"
+OTAK2_PROJECTS = OTAK2_DIR / "projects"
+OTAK2_ARCHIVE = OTAK2_DIR / "archive"
+for d in (OTAK2_INBOX, OTAK2_PROJECTS, OTAK2_ARCHIVE):
+    d.mkdir(parents=True, exist_ok=True)
 DATA_URL = "http://127.0.0.1:3111/api/data"
 
 # ─── KONFIGURASI 3 LAPIS ───
@@ -78,8 +84,7 @@ def load_existing_contents():
         mems = data.get("memories", [])
         contents = set()
         for m in mems:
-            c = m.get("content", "")
-            c = re.sub(r'^\[[^\]]+\]\s*', '', c).strip()
+            c = normalize_text(m.get("content", ""))
             if c:
                 contents.add(c)
         return contents
@@ -152,6 +157,55 @@ def is_placeholder(text):
         return True
     return False
 
+def normalize_text(text):
+    """Normalisasi teks untuk dedup: strip prefix [..], lowercase, collapse whitespace."""
+    text = re.sub(r'^\[[^\]]+\]\s*', '', text or "")
+    return " ".join(text.lower().split())
+    """Buat slug dari 4 kata pertama teks."""
+    words = re.sub(r'[^a-zA-Z0-9\s]', '', text).split()[:4]
+    slug = "-".join(w.lower() for w in words) if words else "entry"
+    return slug[:40]
+
+
+def write_otak2_entry(source_label, ts, text, date_str):
+    """Tulis satu entri valid sebagai .md ke inbox/ Otak2. Return path file."""
+    OTAK2_INBOX.mkdir(parents=True, exist_ok=True)
+    word_count = len(text.split())
+    now = datetime.now().strftime("%Y%m%d-%H%M%S")
+    slug = slugify(text)
+    filename = f"{now}-{slug}.md"
+    path = OTAK2_INBOX / filename
+    frontmatter = (
+        "---\n"
+        f"source: {source_label}\n"
+        f"timestamp: {ts}\n"
+        f"date: {date_str}\n"
+        f"words: {word_count}\n"
+        "---\n"
+    )
+    path.write_text(frontmatter + text + "\n", encoding="utf-8")
+    return path
+def load_otak2_contents():
+    """Ambil semua body text dari file .md Otak2 untuk cek duplikat."""
+    contents = set()
+    for sub in (OTAK2_INBOX, OTAK2_PROJECTS, OTAK2_ARCHIVE):
+        if not sub.exists():
+            continue
+        for p in sub.glob("*.md"):
+            try:
+                text = p.read_text(encoding="utf-8")
+                if text.startswith("---"):
+                    parts = text.split("---", 2)
+                    body = parts[2].strip() if len(parts) >= 3 else text.strip()
+                else:
+                    body = text.strip()
+                if body:
+                    contents.add(normalize_text(body))
+            except Exception:
+                continue
+    return contents
+
+
 def ingest_file(filepath, source_label, existing_contents, counter):
     """Proses 1 file dan kirim ke memory server."""
     print(f"\n📄 Memproses: {filepath.name}")
@@ -182,7 +236,11 @@ def ingest_file(filepath, source_label, existing_contents, counter):
             continue
         seen_texts.add(text)
 
-        # Cek output terminal
+        # Cek duplikat global (memory server + Otak2)
+        if normalize_text(text) in existing_contents:
+            print(f'   🔁 Skip sudah ada: [{ts}] {text[:30]}...')
+            skipped_count += 1
+            continue
         if is_terminal_output(text):
             print(f"   🖥️ Skip output terminal: [{ts}] {text[:30]}...")
             skipped_count += 1
@@ -206,22 +264,17 @@ def ingest_file(filepath, source_label, existing_contents, counter):
         else:
             content = f"[Catatan {source_label} {date_str} {ts}] {text}"
 
-        # Kirim ke memory server
+        # Tulis ke Otak2 (bukan memory server)
         try:
-            payload = {"role": "user", "content": content}
-            resp = requests.post(MEMORY_URL, json=payload, timeout=60)
-            if resp.status_code == 200:
-                sent_count += 1
-                increment_daily_count()
-                print(f"   ✅ Terkirim: [{ts}] {text[:40]}...")
-            elif resp.status_code == 503:
-                print(f"   ⏸️ Server limit (503), ingest dihentikan. Retry besok.")
-                print(f"   ℹ️ File TETAP di wadah_ketikan/ untuk retry.")
-                return sent_count, skipped_count, True  # STOP loop, jangan pindah file
-            else:
-                print(f"   ❌ Gagal kirim [{ts}]: HTTP {resp.status_code}")
+            otak_path = write_otak2_entry(source_label, ts, text, date_str)
+            sent_count += 1
+            increment_daily_count()
+            print(f"   ✅ Otak2: [{ts}] {text[:40]}... -> {otak_path.name}")
         except Exception as e:
-            print(f"   ❌ Error koneksi [{ts}]: {e}")
+            print(f"   ❌ Gagal tulis Otak2 [{ts}]: {e}")
+
+        # Simpan sebagai konteks untuk iterasi berikutnya
+        previous_context = (ts, text)
 
         # Simpan sebagai konteks untuk iterasi berikutnya
         previous_context = (ts, text)
@@ -264,7 +317,9 @@ def main():
         # Load memori lama (untuk cek duplikat)
         print("🔍 Mengambil daftar memori lama untuk cek duplikat...")
         existing_contents = load_existing_contents()
-        print(f"   ✅ {len(existing_contents)} memori lama terdeteksi")
+        otak_contents = load_otak2_contents()
+        existing_contents = existing_contents | otak_contents
+        print(f"   ✅ {len(existing_contents)} memori lama terdeteksi (incl Otak2)")
         print()
 
         # Init counter
